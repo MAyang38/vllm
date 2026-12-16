@@ -182,6 +182,10 @@ class SchedulerInterface(ABC):
         """Number of unfinished requests in the scheduler's internal queue."""
         raise NotImplementedError
 
+    def can_wait_for_prefill_output(self) -> bool:
+        """Whether all remaining work depends on in-flight prefill results."""
+        return False
+
     def has_unfinished_requests(self) -> bool:
         """Returns True if there are unfinished requests in the scheduler's
         internal queue."""

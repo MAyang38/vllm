@@ -119,6 +119,10 @@ class KVTransferConfig:
     'recompute': reschedule the request to recompute failed blocks
     'fail': immediately fail the request with an error finish reason (default)"""
 
+    enable_pd_idle_optimization: bool = False
+    """Allow single-output PP producers to admit new prompts while waiting
+    and coordinated DP consumers to skip globally idle dummy forwards."""
+
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.
 

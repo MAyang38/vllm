@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from vllm.config import ParallelConfig
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.distributed.utils import (
     cpu_all_reduce_,
@@ -72,6 +73,19 @@ def _worker(rank: int, world_size: int, port: int, stateless_port: int):
     t = _make_input(rank, world_size, 0)
     cpu_all_reduce_(t, stateless_pg)
     torch.testing.assert_close(t, expected, rtol=0, atol=0)
+
+    # Idle decode ranks must join a peer's forward. Both partial and
+    # unanimous pauses keep the dummy pass until the normal pause barrier.
+    parallel = ParallelConfig()
+    for tokens, pause, expected_forward in (
+        (False, False, False),
+        (rank == 0, False, True),
+        (False, rank == world_size - 1, True),
+        (False, True, True),
+        (False, False, False),
+    ):
+        required = parallel.dp_forward_required(stateless_pg, tokens, pause)
+        assert required == expected_forward
 
     dist.destroy_process_group()
 
