@@ -134,6 +134,8 @@ class EngineCore:
     _checkpoint_state = CheckpointState.RUNNING
     _checkpoint_error: str | None = None
     _kv_cache_reclaimable = False
+    _wait_for_pp_input: Callable[[Callable[[], bool]], bool] | None = None
+    _sync_dp_forward: Callable[[bool], None] | None = None
 
     def __init__(
         self,
@@ -774,15 +776,37 @@ class EngineCore:
         batch_queue = self.batch_queue
         assert batch_queue is not None
 
-        # Try to schedule a new batch if the batch queue is not full, but
-        # the scheduler may return an empty batch if all requests are scheduled.
-        # Note that this is not blocking.
+        # A free slot can accept a new batch, even if all previous prompts
+        # have already been submitted.
         assert len(batch_queue) < self.batch_queue_size
 
         model_executed = False
         deferred_scheduler_output = None
-        if self.scheduler.has_requests():
-            scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        schedule = self.scheduler.has_requests()
+        if (
+            self._wait_for_pp_input is not None
+            and batch_queue
+            and self.scheduler.can_wait_for_prefill_output()
+        ):
+            poll = getattr(batch_queue[-1][0], "poll", None)
+            if poll is not None:
+                if self._wait_for_pp_input(poll):
+                    # Leave the oldest future queued and admit the new input.
+                    return None, False
+                schedule = False  # Retire the oldest result before issuing more work.
+
+        scheduler_output = (
+            self.scheduler.schedule(self._should_throttle_prefills())
+            if schedule
+            else None
+        )
+        if self._sync_dp_forward is not None:
+            # Ranks with no local requests must participate in the same vote.
+            self._sync_dp_forward(
+                scheduler_output is not None
+                and scheduler_output.total_num_scheduled_tokens > 0
+            )
+        if scheduler_output is not None:
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -1396,6 +1420,19 @@ class EngineCoreProc(EngineCore):
             self.process_input_queue_block = True
             self._init_data_parallel(vllm_config)
 
+            kv = vllm_config.kv_transfer_config
+            parallel = vllm_config.parallel_config
+            if (
+                kv is not None
+                and kv.enable_pd_idle_optimization
+                and kv.is_kv_producer
+                and not kv.is_kv_consumer
+                and vllm_config.scheduler_config.async_scheduling
+                and parallel.pipeline_parallel_size > 1
+                and parallel.data_parallel_size == 1
+            ):
+                self._wait_for_pp_input = self._poll_prefill
+
             super().__init__(
                 vllm_config,
                 executor_class,
@@ -1816,6 +1853,17 @@ class EngineCoreProc(EngineCore):
                 *counts, kv_cache_usage=self.scheduler.get_kv_cache_usage()
             )
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
+
+    def _poll_prefill(self, poll: Callable[[], bool]) -> bool:
+        """Yield a free PP slot to new input while waiting on the oldest batch."""
+        deadline = time.monotonic() + _INPUT_SPIN_DURATION_S
+        while not poll():
+            if not self.input_queue.empty():
+                return True
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.0004)
+        return False
 
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
@@ -2558,6 +2606,8 @@ class DPEngineCoreProc(EngineCoreProc):
     """ZMQ-wrapper for running EngineCore in background process
     in a data parallel context."""
 
+    _needs_dummy_forward = True
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -2621,6 +2671,33 @@ class DPEngineCoreProc(EngineCoreProc):
         self.dp_size = dp_size
         dp_group, dp_store = parallel_config.stateless_init_dp_group(return_store=True)
         self.dp_group, self.dp_store = dp_group, dp_store
+
+        kv = vllm_config.kv_transfer_config
+        if (
+            self.has_coordinator
+            and parallel_config.pipeline_parallel_size == 1
+            and vllm_config.scheduler_config.async_scheduling
+            and not parallel_config.enable_elastic_ep
+            and not parallel_config.enable_fault_tolerance
+            and kv is not None
+            and kv.is_kv_consumer
+            and not kv.is_kv_producer
+        ):
+            # Agree once at startup. A rank-local toggle would desynchronize
+            # the per-step collectives if a peer did not opt in.
+            disabled, _ = parallel_config.sync_dp_state(
+                dp_group, not kv.enable_pd_idle_optimization, False
+            )
+            if not disabled:
+                self._sync_dp_forward = self._vote_on_forward
+
+    def _vote_on_forward(self, has_tokens: bool) -> None:
+        self._needs_dummy_forward = True
+        if self.engines_running:
+            parallel = self.vllm_config.parallel_config
+            self._needs_dummy_forward = parallel.dp_forward_required(
+                self.dp_group, has_tokens, self.pending_pause
+            )
 
     def shutdown(self):
         super().shutdown()
@@ -2780,9 +2857,9 @@ class DPEngineCoreProc(EngineCoreProc):
                     # All engines are idle.
                     continue
 
-                # Execute a dummy pass when no ready requests ran, unless the
-                # engine is sleeping.
-                elif not self.model_executor.is_sleeping:
+                # Keep idle ranks in peer collectives unless the whole group
+                # agreed that this step has no forward.
+                elif self._needs_dummy_forward and not self.model_executor.is_sleeping:
                     with self.capture_iteration_details(None) as iteration_details:
                         self.execute_dummy_batch()
                     if iteration_details is not None and not self.has_coordinator:

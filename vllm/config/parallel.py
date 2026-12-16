@@ -958,6 +958,15 @@ class ParallelConfig:
         aggregated_has_unfinished = bool(tensor.item())
         return aggregated_has_unfinished
 
+    def dp_forward_required(
+        self, dp_group: ProcessGroup, has_tokens: bool, pending_pause: bool
+    ) -> bool:
+        """Keep peers aligned for real work and the dummy step of a pause."""
+        # Even a unanimous pause needs a forward. Only the end-of-step
+        # collective may acknowledge pause consensus.
+        required, _ = self.sync_dp_state(dp_group, has_tokens or pending_pause, False)
+        return required
+
     def sync_dp_state(
         self, dp_group: ProcessGroup, has_unfinished: bool, pending_pause: bool
     ) -> tuple[bool, bool]:

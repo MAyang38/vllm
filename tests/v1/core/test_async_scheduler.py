@@ -31,6 +31,39 @@ def _make_model_runner_output(
     )
 
 
+def test_pp_wait_ends_when_another_prompt_arrives():
+    scheduler = create_scheduler(async_scheduling=True, pipeline_parallel_size=2)
+    first, second = create_requests(num_requests=2, max_tokens=1)
+    scheduler.add_request(first)
+    initial = scheduler.schedule()
+    assert scheduler.can_wait_for_prefill_output()
+
+    scheduler.add_request(second)
+    assert not scheduler.can_wait_for_prefill_output()
+    following = scheduler.schedule()
+    assert following.num_scheduled_tokens == {
+        second.request_id: second.num_prompt_tokens
+    }
+    for batch in (initial, following):
+        scheduler.update_from_output(batch, _make_model_runner_output(batch))
+    assert first.num_output_tokens == second.num_output_tokens == 1
+    assert not scheduler.can_wait_for_prefill_output()
+
+
+@pytest.mark.parametrize("num_tokens,max_tokens", [(64, 1), (16, 2)])
+def test_pp_wait_does_not_defer_prompt_chunks_or_decodes(num_tokens, max_tokens):
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        pipeline_parallel_size=2,
+        max_num_batched_tokens=32,
+        max_model_len=128,
+    )
+    (request,) = create_requests(1, num_tokens=num_tokens, max_tokens=max_tokens)
+    scheduler.add_request(request)
+    scheduler.schedule()
+    assert not scheduler.can_wait_for_prefill_output()
+
+
 @pytest.mark.parametrize("max_tokens", [1, 2, 3, 5])
 def test_stop_by_max_tokens(max_tokens: int):
     scheduler = create_scheduler(async_scheduling=True)

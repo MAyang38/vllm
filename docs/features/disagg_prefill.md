@@ -5,6 +5,26 @@ This page introduces you to the disaggregated prefilling feature in vLLM.
 !!! note
     This feature is experimental and subject to change.
 
+## Experimental idle-step optimization
+
+With asynchronous scheduling, set `"enable_pd_idle_optimization": true` in
+the top-level `--kv-transfer-config` JSON on either service. It defaults to
+`false`. Keep the same configuration on all ranks of a service.
+
+- On a producer with PP greater than one and DP equal to one, an available
+  pipeline slot can accept another request while earlier batches finish.
+  This applies when all running prompts have been submitted in full and
+  request a single output token. The token budget per batch stays unchanged.
+- On a coordinated MoE consumer with PP equal to one and DP greater than one,
+  a CPU collective checks for work before each active step. If any rank has
+  tokens or a pause pending, idle peers still perform the dummy forward.
+  Otherwise the engine skips that forward and continues connector processing.
+  Elastic expert parallelism and fault tolerance use the original path.
+
+Eligible consumer ranks check for unanimous opt-in once at startup. The
+extra per-step collective can increase latency on busy decoders. Compare
+end-to-end first-token latency and throughput with the option off and on.
+
 ## Why disaggregated prefilling?
 
 Two main reasons:

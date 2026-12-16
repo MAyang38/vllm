@@ -3294,6 +3294,21 @@ class Scheduler(SchedulerInterface):
         num_waiting -= self.num_waiting_for_streaming_input
         return num_waiting + num_running
 
+    def can_wait_for_prefill_output(self) -> bool:
+        # Never defer a chunk, a decode or a pending connector push.
+        running, waiting = self.get_request_counts()
+        return (
+            running > 0
+            and not waiting
+            and not self.finished_req_ids
+            and self.ec_connector is None
+            and not (self.connector and self.connector.has_pending_push_work())
+            and all(
+                req.max_tokens == 1 and req.num_computed_tokens >= req.num_prompt_tokens
+                for req in self.running
+            )
+        )
+
     def has_finished_requests(self) -> bool:
         if self.finished_req_ids:
             return True
